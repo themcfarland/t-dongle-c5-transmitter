@@ -1,15 +1,15 @@
-# LILYGO T-Dongle-C5 ESPARGOS Test Transmitter
+# LILYGO T-Dongle-C5 ESPARGOS Wi-Fi / BLE Test Transmitter
 
 **[Install firmware from your browser →](https://espargos.net/t-dongle-c5-transmitter/)**
 
 <img src="img/dongle-in-powerbank.png" align="right" width="260" alt="LILYGO T-Dongle-C5 plugged into a power bank">
 
-This repository contains the source code for a Wi-Fi test transmitter running on
+This repository contains the source code for a Wi-Fi and Bluetooth LE test transmitter running on
 a [LILYGO T-Dongle-C5](https://lilygo.cc/en-us/products/t-dongle-c5).
 It is intended for experiments with [ESPARGOS](https://espargos.net/) and transmits
-configurable 802.11 frames that can be used as known test signals for channel
-measurement experiments. You can plug the T-Dongle-C5 into a power bank and use
-that as a portable test transmitter.
+configurable 802.11 frames or Bluetooth LE advertisements for RF measurement
+experiments. Plug the T-Dongle-C5 into a power bank to use it as a portable
+test transmitter.
 
 The firmware is built with ESP-IDF for the ESP32-C5. It uses the T-Dongle-C5
 display, button, and RGB LED.
@@ -20,6 +20,8 @@ has been flashed.
 ## Features
 
 - Sends broadcast 802.11 data frames at a configurable interval.
+- BLE advertising with 1M, 2M secondary, or Coded PHY, configurable interval,
+  and fixed or swept advertising channels.
 - The firmware does not join an access point or act as one.
 - Supports 802.11b, 802.11g, 802.11n HT20, 802.11n HT40, and 802.11ax HE20
   PPDU types.
@@ -29,7 +31,8 @@ has been flashed.
 - Shows the current transmitter configuration on the built-in display.
 - Uses the RGB LED color to identify the selected transmitter index.
 - Transmitter index is just a method of separating multiple transmitters:
-  Each one gets its own MAC address and associated color.
+  Wi-Fi frames use the index in their source/BSSID addresses. In BLE mode,
+  it sets the advertised name (`ESPARGOS TX 1` through `ESPARGOS TX 5`).
 
 ## Hardware
 
@@ -56,13 +59,14 @@ Adjust the serial port for your machine.
 
 ## Configuration
 
-Defaults can be changed with:
+Wi-Fi compile-time defaults can be changed with:
 
 ```sh
 idf.py menuconfig
 ```
 
-The transmitter settings are under `CSI transmitter`.
+The Wi-Fi defaults are under `CSI transmitter`. Select WiFi or Bluetooth LE
+and adjust settings on the device. See the [manual](manual/README.md) for details.
 
 Runtime changes made on the device are saved to NVS. To return to menuconfig
 defaults, erase the flash or clear NVS before flashing again.
@@ -76,10 +80,6 @@ The T-Dongle-C5 button controls the on-device menu:
 - Long press in the setup menu: edit the selected setting.
 - Short press while editing: cycle through values.
 - Long press while editing: apply and save the value.
-
-The home screen shows the active transmitter index, channel, modulation, rate,
-interval, and transmit power. Serial logs also report the active configuration
-and packet counters.
 
 ## Note
 Due to the quite limited complexity of this firmware, the majority of the source code has been AI-generated.

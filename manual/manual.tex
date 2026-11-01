@@ -2,7 +2,7 @@
 % Build:  xelatex manual.tex   (three times for cross-references)
 %         make                  (via Makefile)
 %
-% This manual documents the LILYGO T-Dongle-C5 based WiFi test transmitter for
+% This manual documents the LILYGO T-Dongle-C5 based WiFi / Bluetooth LE test transmitter for
 % ESPARGOS channel measurement experiments. It deliberately mirrors the visual
 % style of the other ESPARGOS manuals (Quick Start Manual, Aperture Kit
 % supplement).
@@ -186,8 +186,8 @@
 %%──────────────────────────────────────────────────────────────────────────
 \newcommand{\espname}{\textcolor{espgreen}{\textbf{ESPARGOS}}}
 \newcommand{\espdongle}{\textcolor{espgreen}{\textbf{T-Dongle-C5 Test Transmitter}}}
-\newcommand{\manualrev}{1.0}
-\newcommand{\manualdate}{July 2026}
+\newcommand{\manualrev}{1.1}
+\newcommand{\manualdate}{November 2026}
 \newcommand{\manualrevision}{Rev~\manualrev, \manualdate}
 \setlength{\parskip}{3pt plus 1pt}
 \setlength{\parindent}{0pt}
@@ -245,7 +245,7 @@
   \node[anchor=south, text=espdark,
         font=\fontsize{12}{14}\bfseries\selectfont]
     at ([yshift=13mm]current page.south)
-    {A Portable WiFi Test Signal Source};
+    {Portable WiFi and Bluetooth LE Test Signals};
 
   %% Label
   \node[anchor=south, text=esptextgray,
@@ -298,13 +298,17 @@
 \section{Overview}
 \label{sec:overview}
 
-The \espdongle{} is a WiFi test transmitter for experiments with \espname{}
-antenna arrays. It runs on a LILYGO T-Dongle-C5 (ESP32-C5) and continuously
-transmits \textbf{broadcast 802.11 data frames} at a configurable interval.
-These frames serve as known test signals: every frame that an \espname{} array
-receives yields one channel measurement (CSI). The transmitter never joins a
-WiFi network and never acts as an access point; it simply keeps sending frames
-on a fixed 2.4\,GHz channel.
+The \espdongle{} is a WiFi and Bluetooth Low Energy (BLE) test transmitter
+for experiments with \espname{} antenna arrays. Select the signal type with
+\textbf{Protocol}, the first setting in the on-device menu:
+\begin{itemize}[leftmargin=1.5em, itemsep=2pt, topsep=2pt]
+  \item \textbf{WiFi:} broadcast 802.11 data frames on a fixed 2.4\,GHz channel,
+        at a configurable interval, for CSI measurements. The dongle never
+        joins a network or acts as an access point.
+  \item \textbf{Bluetooth LE:} advertisements with a configurable interval.
+        Choose 1M, 2M (secondary), or Coded PHY, with a fixed advertising
+        channel or a sweep across channels 37--39.
+\end{itemize}
 
 The dongle is powered over USB: plugged into a \textbf{power bank}
 (Figure~\ref{fig:dongle-photo}), it becomes a fully portable test transmitter
@@ -312,24 +316,24 @@ that you can carry around the room.
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.54\linewidth]{img/dongle-in-powerbank.png}
+  \includegraphics[width=0.36\linewidth]{img/dongle-in-powerbank.png}
   \caption{The \espdongle{} plugged into a power bank, showing the active
   configuration on its display.}
   \label{fig:dongle-photo}
 \end{figure}
 
-All transmission parameters, i.e., channel, modulation, rate, packet interval
-and transmit power, can be changed \textbf{directly on the device} using its
-single button and built-in display (Section~\ref{sec:controls}); no serial
+The protocol and its transmission settings can be changed \textbf{directly on the device} using its
+single button and built-in display (Section~\ref{sec:controls}). No serial
 console or computer is needed. Settings are stored in flash and survive
 reboots and power loss.
 
 \subsection{Transmitter Index}
 When you use several test transmitters at once, the \textbf{TX index}
-(1--5) tells them apart. The index is embedded in the last byte of the
-transmitter's MAC address (source address and BSSID), so the receiving side
-can distinguish the transmitters by MAC address. Each index also has a fixed
-accent color, shown on the dongle's LED and display background:
+(1--5) selects a fixed accent color on the LED and display background.
+In WiFi mode, the index also replaces the last byte of the frame's source
+address and BSSID, allowing receivers to distinguish transmitters by MAC
+address. In BLE mode it sets the advertised name, \texttt{ESPARGOS TX 1}
+through \texttt{ESPARGOS TX 5}.
 
 \begin{center}
 \begin{tabular}{@{}cccccc@{}}
@@ -354,12 +358,15 @@ accent color, shown on the dongle's LED and display background:
 \label{sec:controls}
 
 After a short splash screen, the dongle shows the \textbf{home screen}: the
-ESPARGOS logo on the accent-colored background and a scrolling status line
-with the complete active configuration, for example:
+ESPARGOS logo on the accent-colored background. WiFi uses a scrolling status
+line with the active configuration, for example:
 
 \begin{center}
 \texttt{\small TX 1 | CH 5 | 11n HT20 | MCS0 | INT 20ms | PWR 20.00dBm}
 \end{center}
+
+BLE uses the same scrolling status line, showing TX index, PHY, channel or
+sweep range, interval, and power.
 
 Everything is controlled with the \textbf{single button} on the dongle. A
 \emph{short press} always means ``next'', a \emph{long press}
@@ -408,16 +415,16 @@ value (\emph{Edit} $\rightarrow$ \emph{Setup}).}
 In detail:
 
 \begin{itemize}[leftmargin=1.5em, itemsep=2pt, topsep=2pt]
-  \item \textbf{Home screen, short press:} opens the setup menu.
+  \item \textbf{Home screen, short press:} opens the setup menu at \textbf{Protocol}.
   \item \textbf{Setup menu (header \texttt{SETUP k/n}):} a short press moves
-        to the next setting; after the last setting it returns to the home
+        to the next setting. After the last setting it returns to the home
         screen. A long press starts editing the displayed setting.
   \item \textbf{Edit mode (header \texttt{EDIT k/n}):} a short press cycles
-        to the next value of the setting; a long press applies the new value,
+        to the next value of the setting. A long press applies the new value,
         stores it permanently and returns to the setup menu.
   \item While the button is held down, the header previews what the long
         press will do (\texttt{EDIT} or \texttt{APPLY}), so you can release
-        with confidence.
+        with confidence. The action happens when the button is released.
 \end{itemize}
 
 \begin{notebox}
@@ -433,8 +440,14 @@ you apply it with a long press.
 \section{Settings Reference}
 \label{sec:settings}
 
-The setup menu offers the following settings, in this order. The
-\emph{Secondary} entry only appears when the modulation is 802.11n HT40.
+\textbf{Protocol} is always first: choose \textbf{WiFi} or
+\textbf{Bluetooth LE}, then apply with a long press. Only settings for the
+selected protocol appear. A short press on the last setting, \textbf{TX Power},
+returns to the home screen.
+
+\subsection{WiFi}
+After Protocol, the WiFi settings appear in the following order.
+\emph{Secondary} only appears for 802.11n HT40.
 
 \vspace{2pt}
 {\footnotesize
@@ -453,11 +466,10 @@ TX Index    & 1--5 &
   Sets the last MAC address byte and the accent color
   (Section~\ref{sec:overview}). \\
 Modulation  & 802.11b, 802.11g, 11n HT20, 11n HT40, 11ax HE20 &
-  PPDU format of the transmitted frames. HT40 uses a 40\,MHz channel, all
-  others 20\,MHz. \\
+  PPDU format of the transmitted frames. HT40 uses a 40\,MHz channel. \\
 Rate        & depends on modulation &
-  802.11b: 1\,/\,2\,/\,5.5\,/\,11\,Mbps; 802.11g: 6--54\,Mbps;
-  HT20\,/\,HT40: MCS\,0--7; HE20: MCS\,0--9. \\
+  802.11b: 1\,/\,2\,/\,5.5\,/\,11\,Mbps. 802.11g: 6--54\,Mbps.
+  HT20\,/\,HT40: MCS\,0--7. HE20: MCS\,0--9. \\
 Secondary   & Above, Below &
   Position of the secondary 20\,MHz channel (HT40 only). \\
 Interval    & 1\,ms--1000\,ms &
@@ -469,19 +481,60 @@ TX Power    & 2--21\,dBm &
 \end{tabularx}
 }
 
-\begin{notebox}
-Applied settings are stored in non-volatile flash memory (NVS) and are
-restored on the next boot. To reset the transmitter to its compiled-in
-defaults, erase the flash (\texttt{idf.py erase-flash}) and flash the
-firmware again.
-\end{notebox}
-
 \begin{warnbox}[Match the ESPARGOS Channel Configuration]
-For CSI measurements the transmitter's channel settings must match the
-receiving \espname{} arrays: same primary channel and, when transmitting
-HT40, a secondary channel position that overlaps the arrays' configuration.
-A channel mismatch is the most common reason for ``no CSI received''.
+For CSI measurements the WiFi channel settings must match the receiving
+\espname{} arrays: same primary channel and, for HT40, an overlapping
+secondary channel position.
 \end{warnbox}
+
+\clearpage
+\subsection{Bluetooth LE}
+\label{sec:ble}
+Choose \textbf{Bluetooth LE} under \textbf{Protocol} to see these settings.
+The menu shows Channel in Fixed mode and Dwell time in Sweep mode.
+
+{\footnotesize
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabularx}{\linewidth}{@{}>{\bfseries\raggedright\arraybackslash}p{2.0cm}
+  >{\raggedright\arraybackslash}p{3.2cm}
+  >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Setting} & \textbf{Values} & \textbf{Notes} \\
+\midrule
+Channel mode & Fixed, Sweep 37--39 & Stay on one channel or cycle through all three. \\
+Channel & 37, 38, 39 & Frequency shown on the display. \\
+TX Index & 1--5 & Advertised name and LED/display color. \\
+Interval & 20--10000\,ms & 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000\,ms. \\
+BLE PHY & 1M, 2M (secondary), Coded & Coded: 125\,kbps. \\
+Dwell time & 100--20000\,ms & Sweep only: 100, 200, 500, 1000, 2000, 5000, 10000, 20000\,ms. \\
+TX Power & $-15$ to $+20$\,dBm & 3\,dB steps through $+18$\,dBm, plus $+20$\,dBm. \\
+\bottomrule
+\end{tabularx}
+}
+
+Sweep visits channels 37, 38, and 39 in order, spending the selected dwell
+time on each. Dwell time must exceed the advertising interval by at least
+10\,ms. The menu adjusts it automatically when you increase the interval.
+The controller adds up to 10\,ms of random delay between advertising events.
+
+\begin{center}
+\begin{tabular}{@{}rr@{}}
+\toprule
+\textbf{Advertising channel} & \textbf{Frequency} \\
+\midrule
+37 & 2402\,MHz \\
+38 & 2426\,MHz \\
+39 & 2480\,MHz \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+In 1M mode, the complete advertisement is sent on the selected channel.
+2M mode starts with a short 1M announcement on channel 37, 38, or 39.
+It then sends the actual 2M packet on a different channel, chosen by the
+Bluetooth controller. Coded mode works the same way, but sends both parts
+using Coded S=8 (125\,kbps).
 
 %%══════════════════════════════════════════════════════════════════════════
 %%  FIRMWARE
@@ -504,45 +557,38 @@ idf.py -p /dev/ttyACM0 flash monitor
 \end{lstlisting}
 
 Adjust the serial port to your machine. To enter the ESP32-C5 BOOT mode for
-flashing, \textbf{hold the button while plugging the dongle in}.
+flashing, \textbf{hold the button while plugging the dongle in}, then release it.
+If it remains in BOOT mode after flashing, unplug and reconnect without holding
+the button.
 
 \subsection{Compile-Time Defaults (menuconfig)}
-The factory defaults of all transmitter settings can be changed before
+The factory defaults of the WiFi settings can be changed before
 compiling with
 
 \begin{lstlisting}[language=bash]
 idf.py menuconfig
 \end{lstlisting}
 
-under the menu item \textbf{CSI transmitter}. It contains the same settings
-as the on-device menu (default modulation, rate\,/\,MCS, channel, secondary
+under the menu item \textbf{CSI transmitter}. It contains the WiFi settings
+(default modulation, rate\,/\,MCS, channel, secondary
 channel, TX index, interval and maximum TX power), with two differences:
 the interval accepts any value from 1\,ms to 60\,s (not just the preset
 list), and the TX power is given in units of 0.25\,dBm (8--84, default
-80\,=\,20\,dBm).
+80\,=\,20\,dBm). BLE defaults are 1M, Fixed channel 37, 100\,ms interval,
+1000\,ms dwell, and $+3$\,dBm power. Configure BLE through the on-device menu.
 
 \begin{notebox}
 Settings changed on the running device are stored in NVS and
 \textbf{override} the menuconfig defaults. The menuconfig values only apply
-when no stored configuration exists, i.e., after the flash has been erased.
+when no stored configuration exists. To reset, run \texttt{idf.py erase-flash}
+and flash again.
 \end{notebox}
 
 \subsection{Serial Monitor}
-The dongle logs its active configuration and per-second packet counters
-(transmitted frames, transmit failures, current channel) on the USB serial
-console, e.g.\ via \texttt{idf.py monitor}. This is useful to verify that
-frames are actually being sent, but it is not required for normal operation.
-
-%%══════════════════════════════════════════════════════════════════════════
-%%  NOTES PAGE  (filler so the total page count stays divisible by 4 for
-%%  brochure printing; also handy for the reader)
-%%══════════════════════════════════════════════════════════════════════════
-\clearpage
-\section*{Notes}
-\vspace{4mm}
-\foreach \n in {1,...,11}{%
-  \textcolor{esprulegray}{\rule{\linewidth}{0.5pt}}\par\vspace{10.5mm}%
-}
+Open \texttt{idf.py monitor} to see the active channel, PHY, interval, and
+transmit power. WiFi also reports transmit attempts and failures each second.
+If transmission stops, check the log for an error. Applying a setting starts
+the radio again.
 
 %%══════════════════════════════════════════════════════════════════════════
 %%  BACK COVER

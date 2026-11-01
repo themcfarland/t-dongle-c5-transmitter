@@ -22,6 +22,7 @@
 #include "lvgl.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "tx_ble.h"
 
 static const char *TAG = "csi_tx";
 static const char *NVS_NAMESPACE = "csi_tx";
@@ -74,13 +75,18 @@ typedef enum {
 } csi_tx_ui_mode_t;
 
 typedef enum {
+    CSI_TX_MENU_PROTOCOL,
+    CSI_TX_MENU_CHANNEL_MODE,
     CSI_TX_MENU_CHANNEL,
     CSI_TX_MENU_TX_INDEX,
     CSI_TX_MENU_MODULATION,
     CSI_TX_MENU_RATE,
     CSI_TX_MENU_SECONDARY,
     CSI_TX_MENU_INTERVAL,
+    CSI_TX_MENU_BLE_PHY,
+    CSI_TX_MENU_DWELL,
     CSI_TX_MENU_TX_POWER,
+    CSI_TX_MENU_COUNT,
 } csi_tx_menu_item_t;
 
 typedef struct {
@@ -94,6 +100,8 @@ typedef struct {
 } __attribute__((packed)) wifi_frame_t;
 
 typedef struct {
+    bool ble;
+    tx_ble_config_t ble_config;
     csi_tx_modulation_t modulation;
     uint8_t protocol_bitmap;
     uint8_t channel;
@@ -121,6 +129,7 @@ typedef struct {
     uint8_t current_channel;
     uint32_t tx_count;
     uint32_t tx_failures;
+    bool radio_running;
 } csi_tx_state_t;
 
 typedef struct {
@@ -136,7 +145,27 @@ typedef struct {
 } csi_tx_persisted_config_t;
 
 #define CSI_TX_CONFIG_MAGIC 0x43534954UL
-#define CSI_TX_CONFIG_VERSION 1U
+#define CSI_TX_CONFIG_VERSION 3U
+
+/* Keep the v1 layout intact so existing Wi-Fi settings survive the upgrade. */
+typedef struct {
+    csi_tx_persisted_config_t wifi;
+    uint8_t ble;
+    uint8_t phy;
+    uint8_t channel;
+    uint8_t sweep;
+    uint32_t dwell_ms;
+    uint8_t power_level;
+} csi_tx_persisted_config_v2_t;
+
+typedef struct {
+    csi_tx_persisted_config_v2_t v2;
+    uint32_t ble_interval_ms;
+} csi_tx_persisted_config_v3_t;
+
+static const uint32_t s_ble_interval_options_ms[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000};
+
+static const uint32_t s_dwell_options_ms[] = {100, 200, 500, 1000, 2000, 5000, 10000, 20000};
 
 static const uint32_t s_interval_options_ms[] = {
     1, 2, 5, 7, 10, 11, 13, 15, 16, 20, 25, 50, 100, 200, 500, 1000,
@@ -206,6 +235,7 @@ static wifi_frame_t s_frame;
 static csi_tx_state_t s_state;
 static uint8_t s_base_mac[6];
 static bool s_wifi_ready;
+static bool s_wifi_initialized;
 static bool s_led_ready;
 static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
 
@@ -322,7 +352,8 @@ static void csi_tx_get_rate_table(csi_tx_modulation_t modulation,
     default:
         selected_rates = s_rates_mcs;
         selected_names = s_rate_names_mcs;
-        selected_count = sizeof(s_rates_mcs) / sizeof(s_rates_mcs[0]);
+        selected_count = modulation == CSI_TX_MOD_HE20
+            ? sizeof(s_rates_mcs) / sizeof(s_rates_mcs[0]) : 8;
         break;
     }
 
@@ -354,6 +385,25 @@ static void csi_tx_resolve_config(csi_tx_config_t *config)
     const char *const *rate_names = NULL;
     size_t rate_count = 0;
 
+    if (config->modulation > CSI_TX_MOD_HE20) {
+        config->modulation = CSI_TX_MOD_HT20;
+    }
+    if (config->ble_config.phy < 1 || config->ble_config.phy > TX_BLE_PHY_COUNT) config->ble_config.phy = 1;
+    if (config->ble_config.channel < 37 || config->ble_config.channel > 39) config->ble_config.channel = 37;
+    if (config->ble_config.interval_ms < 20 || config->ble_config.interval_ms > 10000) config->ble_config.interval_ms = 100;
+    if (config->ble_config.dwell_ms < 100 || config->ble_config.dwell_ms > 60000) config->ble_config.dwell_ms = 1000;
+    if (config->ble_config.dwell_ms < config->ble_config.interval_ms + 10) {
+        for (size_t i = 0; i < sizeof(s_dwell_options_ms) / sizeof(s_dwell_options_ms[0]); ++i) {
+            if (s_dwell_options_ms[i] >= config->ble_config.interval_ms + 10) {
+                config->ble_config.dwell_ms = s_dwell_options_ms[i];
+                break;
+            }
+        }
+    }
+    if (config->ble_config.power_level < TX_BLE_MIN_POWER_LEVEL || config->ble_config.power_level > TX_BLE_MAX_POWER_LEVEL) config->ble_config.power_level = 9;
+    if (config->interval_ms > 60000) config->interval_ms = 60000;
+    if (config->max_tx_power_qdbm < 8) config->max_tx_power_qdbm = 8;
+    if (config->max_tx_power_qdbm > 84) config->max_tx_power_qdbm = 84;
     csi_tx_get_rate_table(config->modulation, &rate_table, &rate_names, &rate_count);
 
     config->protocol_bitmap = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
@@ -368,6 +418,7 @@ static void csi_tx_resolve_config(csi_tx_config_t *config)
     if (config->tx_index < 1 || config->tx_index > 5) {
         config->tx_index = 1;
     }
+    config->ble_config.tx_index = config->tx_index;
     if (config->interval_ms == 0) {
         config->interval_ms = 1;
     }
@@ -432,6 +483,7 @@ static csi_tx_modulation_t csi_tx_get_default_modulation(void)
 static csi_tx_config_t csi_tx_get_default_config(void)
 {
     csi_tx_config_t config = {
+        .ble_config = {.phy = 1, .channel = 37, .dwell_ms = 1000, .power_level = 9, .interval_ms = 100},
         .modulation = csi_tx_get_default_modulation(),
         .channel = CONFIG_CSI_TX_WIFI_CHANNEL,
         .tx_index = CONFIG_CSI_TX_INDEX,
@@ -482,8 +534,8 @@ static void csi_tx_apply_persisted_config(csi_tx_config_t *config, const csi_tx_
 static esp_err_t csi_tx_load_config_from_nvs(csi_tx_config_t *config)
 {
     nvs_handle_t nvs_handle;
-    csi_tx_persisted_config_t persisted;
-    size_t size = sizeof(persisted);
+    csi_tx_persisted_config_v3_t stored = {0};
+    size_t size = sizeof(stored);
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs_handle);
 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
@@ -491,7 +543,7 @@ static esp_err_t csi_tx_load_config_from_nvs(csi_tx_config_t *config)
     }
     ESP_RETURN_ON_ERROR(err, TAG, "failed to open NVS namespace");
 
-    err = nvs_get_blob(nvs_handle, NVS_CONFIG_KEY, &persisted, &size);
+    err = nvs_get_blob(nvs_handle, NVS_CONFIG_KEY, &stored, &size);
     nvs_close(nvs_handle);
 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
@@ -499,14 +551,25 @@ static esp_err_t csi_tx_load_config_from_nvs(csi_tx_config_t *config)
     }
     ESP_RETURN_ON_ERROR(err, TAG, "failed to read config from NVS");
 
-    if (size != sizeof(persisted) ||
-        persisted.magic != CSI_TX_CONFIG_MAGIC ||
-        persisted.version != CSI_TX_CONFIG_VERSION) {
+    csi_tx_persisted_config_v2_t persisted = stored.v2;
+    if (persisted.wifi.magic != CSI_TX_CONFIG_MAGIC ||
+        !((size == sizeof(csi_tx_persisted_config_t) && persisted.wifi.version == 1) ||
+          (size == sizeof(persisted) && persisted.wifi.version == 2) ||
+          (size == sizeof(stored) && persisted.wifi.version == CSI_TX_CONFIG_VERSION))) {
         ESP_LOGW(TAG, "ignoring invalid persisted config");
         return ESP_ERR_INVALID_VERSION;
     }
 
-    csi_tx_apply_persisted_config(config, &persisted);
+    csi_tx_apply_persisted_config(config, &persisted.wifi);
+    if (persisted.wifi.version == CSI_TX_CONFIG_VERSION) {
+        config->ble = persisted.ble != 0;
+        config->ble_config = (tx_ble_config_t) {
+            .phy = persisted.phy, .channel = persisted.channel,
+            .sweep = persisted.sweep != 0, .dwell_ms = persisted.dwell_ms,
+            .power_level = persisted.power_level, .interval_ms = stored.ble_interval_ms,
+        };
+    }
+    if (persisted.wifi.version == 2) config->ble = persisted.ble != 0;
     csi_tx_resolve_config(config);
     ESP_LOGI(TAG, "loaded config from NVS");
     return ESP_OK;
@@ -515,10 +578,16 @@ static esp_err_t csi_tx_load_config_from_nvs(csi_tx_config_t *config)
 static esp_err_t csi_tx_save_config_to_nvs(const csi_tx_config_t *config)
 {
     nvs_handle_t nvs_handle;
-    csi_tx_persisted_config_t persisted = csi_tx_to_persisted_config(config);
+    csi_tx_persisted_config_v2_t persisted = {
+        .wifi = csi_tx_to_persisted_config(config),
+        .ble = config->ble, .phy = config->ble_config.phy,
+        .channel = config->ble_config.channel, .sweep = config->ble_config.sweep,
+        .dwell_ms = config->ble_config.dwell_ms, .power_level = config->ble_config.power_level,
+    };
 
     ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs_handle), TAG, "failed to open NVS namespace");
-    esp_err_t err = nvs_set_blob(nvs_handle, NVS_CONFIG_KEY, &persisted, sizeof(persisted));
+    csi_tx_persisted_config_v3_t stored = {.v2 = persisted, .ble_interval_ms = config->ble_config.interval_ms};
+    esp_err_t err = nvs_set_blob(nvs_handle, NVS_CONFIG_KEY, &stored, sizeof(stored));
     if (err == ESP_OK) {
         err = nvs_commit(nvs_handle);
     }
@@ -624,22 +693,30 @@ static esp_err_t csi_tx_init_wifi(void)
     cfg.ampdu_tx_enable = false;
     cfg.sta_disconnected_pm = false;
 
-    ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "failed to create event loop");
-    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "failed to init Wi-Fi");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "failed to set storage");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "failed to set station mode");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_country(&country), TAG, "failed to set country");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "failed to set STA config");
+    if (!s_wifi_initialized) {
+        ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "failed to create event loop");
+        ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "failed to init Wi-Fi");
+        ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "failed to set storage");
+        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "failed to set station mode");
+        ESP_RETURN_ON_ERROR(esp_wifi_set_country(&country), TAG, "failed to set country");
+        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "failed to set STA config");
+        s_wifi_initialized = true;
+    }
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "failed to start Wi-Fi");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY), TAG, "failed to force 2.4 GHz band");
-    ESP_RETURN_ON_ERROR(csi_tx_apply_wifi_config(&s_state.active_config), TAG, "failed to apply Wi-Fi config");
-
     s_wifi_ready = true;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY), TAG, "failed to force 2.4 GHz band");
     return ESP_OK;
 }
 
 static void csi_tx_log_config(const csi_tx_config_t *config)
 {
+    if (config->ble) {
+        ESP_LOGI(TAG, "ready: Bluetooth LE tx=%u PHY=%s mode=%s fixed_channel=%u interval=%" PRIu32 "ms dwell=%" PRIu32 "ms power=%ddBm",
+                 config->tx_index, tx_ble_phy_name(config->ble_config.phy),
+                 config->ble_config.sweep ? "sweep" : "fixed", config->ble_config.channel,
+                 config->ble_config.interval_ms, config->ble_config.dwell_ms, tx_ble_power_dbm(config->ble_config.power_level));
+        return;
+    }
     ESP_LOGI(TAG,
              "ready: mac=%02x:%02x:%02x:%02x:%02x:%02x tx=%u channel=%u modulation=%s rate=%s interval=%" PRIu32 "ms",
              s_frame.source[0], s_frame.source[1], s_frame.source[2],
@@ -691,34 +768,51 @@ static void csi_tx_set_led_rgb(uint32_t rgb)
     }
 }
 
+static esp_err_t csi_tx_activate_radio(const csi_tx_config_t *config)
+{
+    if (config->ble) {
+        if (s_wifi_ready) {
+            ESP_RETURN_ON_ERROR(esp_wifi_stop(), TAG, "stop Wi-Fi");
+            s_wifi_ready = false;
+        }
+        return tx_ble_start(&config->ble_config);
+    }
+    ESP_RETURN_ON_ERROR(tx_ble_stop(), TAG, "stop BLE");
+    if (!s_wifi_ready) {
+        ESP_RETURN_ON_ERROR(csi_tx_init_wifi(), TAG, "start Wi-Fi");
+    }
+    return csi_tx_apply_wifi_config(config);
+}
+
 static esp_err_t csi_tx_apply_runtime_config(csi_tx_config_t config)
 {
-    csi_tx_config_t previous_config;
+    csi_tx_config_t previous_config = csi_tx_get_active_config();
     esp_err_t persist_err;
 
     csi_tx_resolve_config(&config);
-
-    if (s_wifi_ready) {
-        previous_config = csi_tx_get_active_config();
-        esp_err_t err = csi_tx_apply_wifi_config(&config);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "failed to apply Wi-Fi config: %s; restoring previous config",
-                     esp_err_to_name(err));
-            esp_err_t rollback_err = csi_tx_apply_wifi_config(&previous_config);
-            if (rollback_err != ESP_OK) {
-                ESP_LOGE(TAG, "failed to restore previous Wi-Fi config: %s",
-                         esp_err_to_name(rollback_err));
-            }
-            return err;
+    if (s_tx_timer != NULL && esp_timer_is_active(s_tx_timer)) {
+        ESP_RETURN_ON_ERROR(esp_timer_stop(s_tx_timer), TAG, "pause Wi-Fi timer");
+    }
+    ulTaskNotifyTake(pdTRUE, 0);
+    esp_err_t err = csi_tx_activate_radio(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "failed to apply radio config: %s; restoring previous config", esp_err_to_name(err));
+        esp_err_t rollback_err = csi_tx_activate_radio(&previous_config);
+        taskENTER_CRITICAL(&s_state_lock);
+        s_state.radio_running = rollback_err == ESP_OK;
+        taskEXIT_CRITICAL(&s_state_lock);
+        if (rollback_err != ESP_OK) {
+            ESP_LOGE(TAG, "radio rollback failed: %s", esp_err_to_name(rollback_err));
         }
-    } else {
-        csi_tx_set_runtime_stats(s_state.tx_count, s_state.tx_failures, config.channel);
+        return err;
     }
 
     csi_tx_update_frame_identity(config.tx_index);
-    csi_tx_set_led_rgb(config.accent_rgb);
 
+    uint8_t channel = config.ble ? tx_ble_channel() : config.channel;
     taskENTER_CRITICAL(&s_state_lock);
+    s_state.radio_running = true;
+    s_state.current_channel = channel;
     s_state.active_config = config;
     s_state.edit_config = config;
     taskEXIT_CRITICAL(&s_state_lock);
@@ -728,13 +822,7 @@ static esp_err_t csi_tx_apply_runtime_config(csi_tx_config_t config)
         ESP_LOGW(TAG, "applied config but failed to persist it: %s", esp_err_to_name(persist_err));
     }
 
-    ESP_LOGI(TAG,
-             "applied: tx=%u channel=%u modulation=%s rate=%s interval=%" PRIu32 "ms",
-             config.tx_index,
-             config.channel,
-             config.modulation_name,
-             config.rate_name,
-             config.interval_ms);
+    csi_tx_log_config(&config);
     return ESP_OK;
 }
 
@@ -756,33 +844,56 @@ static esp_err_t csi_tx_init_button(void)
     return gpio_config(&io_config);
 }
 
+static bool csi_tx_menu_item_visible(csi_tx_menu_item_t item, const csi_tx_config_t *config)
+{
+    switch (item) {
+    case CSI_TX_MENU_PROTOCOL:
+    case CSI_TX_MENU_TX_INDEX:
+    case CSI_TX_MENU_TX_POWER:
+        return true;
+    case CSI_TX_MENU_CHANNEL:
+        return !config->ble || !config->ble_config.sweep;
+    case CSI_TX_MENU_CHANNEL_MODE:
+    case CSI_TX_MENU_BLE_PHY:
+        return config->ble;
+    case CSI_TX_MENU_DWELL:
+        return config->ble && config->ble_config.sweep;
+    case CSI_TX_MENU_SECONDARY:
+        return !config->ble && csi_tx_has_secondary_channel(config->modulation);
+    case CSI_TX_MENU_MODULATION:
+    case CSI_TX_MENU_RATE:
+        return !config->ble;
+    case CSI_TX_MENU_INTERVAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static csi_tx_menu_item_t csi_tx_get_next_menu_item(csi_tx_menu_item_t item, const csi_tx_config_t *config)
 {
-    csi_tx_menu_item_t next = item;
-
     do {
-        next = (csi_tx_menu_item_t)(((int)next + 1) % ((int)CSI_TX_MENU_TX_POWER + 1));
-    } while (next == CSI_TX_MENU_SECONDARY && !csi_tx_has_secondary_channel(config->modulation));
-
-    return next;
+        item = (csi_tx_menu_item_t)((item + 1) % CSI_TX_MENU_COUNT);
+    } while (!csi_tx_menu_item_visible(item, config));
+    return item;
 }
 
 static uint8_t csi_tx_get_menu_item_count(const csi_tx_config_t *config)
 {
-    return csi_tx_has_secondary_channel(config->modulation) ? 7 : 6;
+    uint8_t count = 0;
+    for (int i = 0; i < CSI_TX_MENU_COUNT; ++i) {
+        count += csi_tx_menu_item_visible(i, config);
+    }
+    return count;
 }
 
 static uint8_t csi_tx_get_menu_item_position(csi_tx_menu_item_t item, const csi_tx_config_t *config)
 {
-    csi_tx_menu_item_t cursor = CSI_TX_MENU_CHANNEL;
-    uint8_t index = 1;
-
-    while (cursor != item && index < 7) {
-        cursor = csi_tx_get_next_menu_item(cursor, config);
-        index++;
+    uint8_t position = 0;
+    for (int i = 0; i <= item; ++i) {
+        position += csi_tx_menu_item_visible(i, config);
     }
-
-    return index;
+    return position;
 }
 
 static csi_tx_modulation_t csi_tx_get_next_modulation(csi_tx_modulation_t modulation)
@@ -838,7 +949,30 @@ static void csi_tx_cycle_menu_value(csi_tx_config_t *config, csi_tx_menu_item_t 
     size_t rate_count = 0;
 
     switch (item) {
+    case CSI_TX_MENU_PROTOCOL:
+        config->ble = !config->ble;
+        break;
+    case CSI_TX_MENU_CHANNEL_MODE:
+        config->ble_config.sweep = !config->ble_config.sweep;
+        break;
+    case CSI_TX_MENU_BLE_PHY:
+        config->ble_config.phy = config->ble_config.phy % TX_BLE_PHY_COUNT + 1;
+        break;
+    case CSI_TX_MENU_DWELL:
+        for (size_t i = 0; i < sizeof(s_dwell_options_ms) / sizeof(s_dwell_options_ms[0]); ++i) {
+            if (s_dwell_options_ms[i] > config->ble_config.dwell_ms) {
+                config->ble_config.dwell_ms = s_dwell_options_ms[i];
+                goto dwell_done;
+            }
+        }
+        config->ble_config.dwell_ms = s_dwell_options_ms[0];
+    dwell_done:
+        break;
     case CSI_TX_MENU_CHANNEL:
+        if (config->ble) {
+            config->ble_config.channel = 37 + (config->ble_config.channel - 37 + 1) % 3;
+            break;
+        }
         config->channel++;
         if (config->channel > config->max_channel || config->channel < config->min_channel) {
             config->channel = config->min_channel;
@@ -868,10 +1002,30 @@ static void csi_tx_cycle_menu_value(csi_tx_config_t *config, csi_tx_menu_item_t 
         }
         break;
     case CSI_TX_MENU_INTERVAL:
+        if (config->ble) {
+            uint32_t next = s_ble_interval_options_ms[0];
+            for (size_t i = 0; i < sizeof(s_ble_interval_options_ms) / sizeof(s_ble_interval_options_ms[0]); ++i) {
+                if (s_ble_interval_options_ms[i] > config->ble_config.interval_ms) {
+                    next = s_ble_interval_options_ms[i];
+                    break;
+                }
+            }
+            config->ble_config.interval_ms = next;
+            break;
+        }
         config->interval_ms = csi_tx_get_next_interval_ms(config->interval_ms);
         break;
     case CSI_TX_MENU_TX_POWER:
+        if (config->ble) {
+            config->ble_config.power_level++;
+            if (config->ble_config.power_level > TX_BLE_MAX_POWER_LEVEL) {
+                config->ble_config.power_level = TX_BLE_MIN_POWER_LEVEL;
+            }
+            break;
+        }
         config->max_tx_power_qdbm = csi_tx_get_next_tx_power_qdbm(config->max_tx_power_qdbm);
+        break;
+    default:
         break;
     }
 
@@ -880,13 +1034,16 @@ static void csi_tx_cycle_menu_value(csi_tx_config_t *config, csi_tx_menu_item_t 
 
 static bool csi_tx_menu_item_is_last(csi_tx_menu_item_t item, const csi_tx_config_t *config)
 {
-    return item == CSI_TX_MENU_TX_POWER ||
-           (item == CSI_TX_MENU_INTERVAL && !csi_tx_has_secondary_channel(config->modulation));
+    return csi_tx_get_next_menu_item(item, config) == CSI_TX_MENU_PROTOCOL;
 }
 
 static const char *csi_tx_get_menu_title(csi_tx_menu_item_t item)
 {
     switch (item) {
+    case CSI_TX_MENU_PROTOCOL: return "Protocol";
+    case CSI_TX_MENU_CHANNEL_MODE: return "Channel mode";
+    case CSI_TX_MENU_BLE_PHY: return "BLE PHY";
+    case CSI_TX_MENU_DWELL: return "Dwell time";
     case CSI_TX_MENU_CHANNEL:
         return "Channel";
     case CSI_TX_MENU_TX_INDEX:
@@ -916,6 +1073,16 @@ static void csi_tx_format_tx_power(char *buffer, size_t size, int8_t power_qdbm)
 
 static void csi_tx_format_status(char *buffer, size_t size, const csi_tx_config_t *config)
 {
+    if (config->ble) {
+        char channel[32];
+        if (config->ble_config.sweep) snprintf(channel, sizeof(channel), "SWEEP 37-39");
+        else snprintf(channel, sizeof(channel), "CH %u (%uMHz)", config->ble_config.channel,
+                      tx_ble_frequency(config->ble_config.channel));
+        snprintf(buffer, size, "TX %u | BLE %s | %s | INT %" PRIu32 "ms | PWR %ddBm",
+                 config->tx_index, tx_ble_phy_name(config->ble_config.phy), channel,
+                 config->ble_config.interval_ms, tx_ble_power_dbm(config->ble_config.power_level));
+        return;
+    }
     char power[16];
 
     csi_tx_format_tx_power(power, sizeof(power), config->max_tx_power_qdbm);
@@ -951,8 +1118,24 @@ static void csi_tx_format_menu_value(char *buffer,
                                      const csi_tx_config_t *config)
 {
     switch (item) {
+    case CSI_TX_MENU_PROTOCOL:
+        snprintf(buffer, size, "%s", config->ble ? "Bluetooth LE" : "WiFi");
+        break;
+    case CSI_TX_MENU_CHANNEL_MODE:
+        snprintf(buffer, size, "%s", config->ble_config.sweep ? "Sweep 37-39" : "Fixed");
+        break;
+    case CSI_TX_MENU_BLE_PHY:
+        snprintf(buffer, size, "%s", tx_ble_phy_name(config->ble_config.phy));
+        break;
+    case CSI_TX_MENU_DWELL:
+        snprintf(buffer, size, "%" PRIu32 "ms", config->ble_config.dwell_ms);
+        break;
     case CSI_TX_MENU_CHANNEL:
-        snprintf(buffer, size, "%u", config->channel);
+        if (config->ble) {
+            snprintf(buffer, size, "%u (%uMHz)", config->ble_config.channel, tx_ble_frequency(config->ble_config.channel));
+        } else {
+            snprintf(buffer, size, "%u", config->channel);
+        }
         break;
     case CSI_TX_MENU_TX_INDEX:
         snprintf(buffer, size, "%u", config->tx_index);
@@ -968,10 +1151,14 @@ static void csi_tx_format_menu_value(char *buffer,
                  config->secondary_channel == WIFI_SECOND_CHAN_ABOVE ? "ABOVE" : "BELOW");
         break;
     case CSI_TX_MENU_INTERVAL:
-        snprintf(buffer, size, "%" PRIu32 "ms", config->interval_ms);
+        snprintf(buffer, size, "%" PRIu32 "ms", config->ble ? config->ble_config.interval_ms : config->interval_ms);
         break;
     case CSI_TX_MENU_TX_POWER:
-        csi_tx_format_tx_power(buffer, size, config->max_tx_power_qdbm);
+        if (config->ble) {
+            snprintf(buffer, size, "%ddBm", tx_ble_power_dbm(config->ble_config.power_level));
+        } else {
+            csi_tx_format_tx_power(buffer, size, config->max_tx_power_qdbm);
+        }
         break;
     default:
         buffer[0] = '\0';
@@ -1207,7 +1394,14 @@ static void csi_tx_ui_task(void *arg)
         char value[48];
         char body[96];
 
-        csi_tx_format_status(status, sizeof(status), &view_config);
+        csi_tx_config_t status_config = view_config;
+        if (snapshot.ui_mode == CSI_TX_UI_HOME && status_config.ble) {
+            status_config.ble_config.channel = snapshot.current_channel;
+        }
+        csi_tx_format_status(status, sizeof(status), &status_config);
+        if (!snapshot.radio_running) {
+            snprintf(status, sizeof(status), "Radio stopped - apply settings to retry");
+        }
 
         if (view_config.accent_rgb != last_color) {
             lv_obj_set_style_bg_color(s_home_screen, lv_color_hex(view_config.accent_rgb), 0);
@@ -1266,7 +1460,7 @@ static void csi_tx_enter_menu(void)
 {
     taskENTER_CRITICAL(&s_state_lock);
     s_state.ui_mode = CSI_TX_UI_MENU;
-    s_state.menu_item = CSI_TX_MENU_CHANNEL;
+    s_state.menu_item = CSI_TX_MENU_PROTOCOL;
     s_state.edit_config = s_state.active_config;
     s_state.long_press_preview = false;
     taskEXIT_CRITICAL(&s_state_lock);
@@ -1386,6 +1580,10 @@ static void csi_tx_poll_button(void)
     long_press_triggered = false;
 }
 
+#if CONFIG_CSI_TX_SELF_TEST
+#include "tx_selftest.inc"
+#endif
+
 void app_main(void)
 {
     uint16_t sequence = 0;
@@ -1411,7 +1609,7 @@ void app_main(void)
     s_state.active_config = boot_config;
     s_state.edit_config = s_state.active_config;
     s_state.ui_mode = CSI_TX_UI_HOME;
-    s_state.menu_item = CSI_TX_MENU_CHANNEL;
+    s_state.menu_item = CSI_TX_MENU_PROTOCOL;
     s_state.current_channel = s_state.active_config.channel;
 
     ESP_ERROR_CHECK(csi_tx_init_button());
@@ -1424,8 +1622,14 @@ void app_main(void)
 
     csi_tx_prepare_frame();
     csi_tx_update_frame_identity(s_state.active_config.tx_index);
-    csi_tx_set_led_rgb(s_state.active_config.accent_rgb);
-    ESP_ERROR_CHECK(csi_tx_init_wifi());
+    ESP_ERROR_CHECK(csi_tx_activate_radio(&s_state.active_config));
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state.radio_running = true;
+    s_state.current_channel = boot_config.ble ? tx_ble_channel() : boot_config.channel;
+    taskEXIT_CRITICAL(&s_state_lock);
+#if CONFIG_CSI_TX_SELF_TEST
+    csi_tx_self_test();
+#endif
     csi_tx_log_config(&s_state.active_config);
     ESP_ERROR_CHECK(csi_tx_init_tx_timer(xTaskGetCurrentTaskHandle(), s_state.active_config.interval_ms));
 
@@ -1436,12 +1640,37 @@ void app_main(void)
         esp_err_t err;
         uint32_t pending_intervals;
 
-        ESP_ERROR_CHECK(csi_tx_update_tx_timer_interval(config.interval_ms));
         csi_tx_poll_button();
         config = csi_tx_get_active_config();
+        if (config.ble) {
+            if (esp_timer_is_active(s_tx_timer)) {
+                ESP_ERROR_CHECK(esp_timer_stop(s_tx_timer));
+            }
+            ulTaskNotifyTake(pdTRUE, 0);
+            esp_err_t ble_err = tx_ble_poll();
+            taskENTER_CRITICAL(&s_state_lock);
+            s_state.current_channel = tx_ble_channel();
+            s_state.radio_running = tx_ble_running();
+            taskEXIT_CRITICAL(&s_state_lock);
+            if (ble_err != ESP_OK) {
+                ESP_LOGE(TAG, "BLE sweep stopped: %s", esp_err_to_name(ble_err));
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (!csi_tx_get_state_copy().radio_running) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (!esp_timer_is_active(s_tx_timer)) {
+            ulTaskNotifyTake(pdTRUE, 0);
+        }
         ESP_ERROR_CHECK(csi_tx_update_tx_timer_interval(config.interval_ms));
 
-        pending_intervals = ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(5));
+        /* At 100 Hz, pdMS_TO_TICKS(5) is zero and would starve the idle task.
+         * A notification still wakes us immediately, even with a one-tick timeout. */
+        const TickType_t button_poll_ticks = pdMS_TO_TICKS(5) > 0 ? pdMS_TO_TICKS(5) : 1;
+        pending_intervals = ulTaskNotifyTake(pdFALSE, button_poll_ticks);
         if (pending_intervals == 0) {
             int64_t now_us = esp_timer_get_time();
 

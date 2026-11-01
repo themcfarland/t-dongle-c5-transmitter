@@ -210,4 +210,35 @@ config CSI_TX_MAX_TX_POWER_QDBM
     range 8 84
     default 80
 
+config CSI_TX_SELF_TEST
+    bool "Run radio and menu self-test at boot (development only)"
+    default n
+    help
+        Exercise BLE PHYs, channel sweeps, power levels, and Wi-Fi switching.
+        Restores the selected configuration afterwards; does not write NVS.
+
+config CSI_TX_RF_TEST
+    bool "Extend self-test for external BLE receiver capture"
+    depends on CSI_TX_SELF_TEST
+    default n
+    help
+        Emit RFTEST stage markers, wait three seconds for receiver configuration,
+        hold fixed-channel transmissions for twelve seconds, and sweep ten times.
+
+config CSI_TX_WIFI_RF_TEST
+    bool "Run Wi-Fi mode/settings receiver test instead of BLE self-test"
+    depends on CSI_TX_SELF_TEST
+    default n
+    help
+        Exercise every Wi-Fi modulation/rate, HT40 secondary direction, channel,
+        interval, power setting, and transmitter index with serial stage markers.
+
+config CSI_TX_BLE_SETTINGS_RF_TEST
+    bool "Run BLE settings receiver test instead of the standard self-test"
+    depends on CSI_TX_SELF_TEST && CSI_TX_RF_TEST
+    default n
+    help
+        Test every advertising interval, power, index and dwell option, plus
+        secondary-channel Coded payloads and 2M sweeps with an external receiver.
+
 endmenu
